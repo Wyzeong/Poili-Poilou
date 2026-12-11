@@ -2,7 +2,7 @@
    Vues : Accueil / Agenda / Clients / Fiche client / Réglages
    Toute la donnée passe par DB (db.js → IndexedDB). */
 
-const APP_VERSION = "1.53.2"; // Bumper ce numéro (et CACHE_NAME dans sw.js) à chaque mise à jour livrée.
+const APP_VERSION = "1.57.0"; // Bumper ce numéro (et CACHE_NAME dans sw.js) à chaque mise à jour livrée.
 
 const JOURS = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"];
 const JOURS_COURT = ["Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim"];
@@ -178,6 +178,20 @@ async function renderAccueil() {
     })
     .join(" · ");
 
+  const ps = await piecesSummary();
+  const piecesUrgent = ps.late + ps.receptionne;
+  const piecesSub = ps.total === 0 ? "Aucune pièce en cours"
+    : [ps.aCommander && `${ps.aCommander} à commander`, ps.commande && `${ps.commande} commandée${ps.commande > 1 ? "s" : ""}`, ps.receptionne && `${ps.receptionne} à livrer`].filter(Boolean).join(" · ");
+  const piecesBtn = `
+      <button class="home-btn ${piecesUrgent ? "pieces-alert" : ""}" data-nav="pieces">
+        <span class="hb-icon"><svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M3 7l9-4 9 4v10l-9 4-9-4V7zm9-1.8L6.2 7.8 12 10.4l5.8-2.6L12 5.2zM5 9.4v6.3l6 2.7v-6.3L5 9.4zm14 0l-6 2.7v6.3l6-2.7V9.4z"/></svg></span>
+        <span class="hb-text">
+          <span class="hb-title">Pièces à commander ${ps.total ? `<span class="hb-badge">${ps.total}</span>` : ""}</span>
+          <span class="hb-sub">${piecesSub}</span>
+        </span>
+        <svg class="hb-chev" viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>`;
+
   root.innerHTML = `
     <p class="home-greeting">${upcoming > 0 ? `${upcoming} rendez-vous à venir` : "Aucun rendez-vous planifié pour l'instant"}</p>
     ${yearBreakdown ? `<p class="home-greeting-sub">${yearBreakdown}</p>` : ""}
@@ -198,6 +212,7 @@ async function renderAccueil() {
         </span>
         <svg class="hb-chev" viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
+      ${piecesBtn}
       <button class="home-btn" data-nav="clients">
         <span class="hb-icon"><svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M12 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10zm0 2c-4.4 0-8 2.2-8 5v3h16v-3c0-2.8-3.6-5-8-5z"/></svg></span>
         <span class="hb-text">
@@ -234,11 +249,383 @@ async function renderAccueil() {
   `;
 
   root.querySelector('[data-nav="agenda"]').onclick = () => navigate("agenda");
+  root.querySelector('[data-nav="pieces"]').onclick = () => openPiecesSheet();
   root.querySelector('[data-nav="clients"]').onclick = () => navigate("clients");
   root.querySelector('[data-nav="reglages"]').onclick = () => navigate("reglages");
   root.querySelector('[data-nav="rdv-new"]').onclick = () => openRdvForm();
   root.querySelector('[data-nav="recap-honores"]').onclick = () => openRecapHonores();
   root.querySelector('[data-nav="devis"]').onclick = () => openDevisForm();
+}
+
+// ---------- Pièces à commander ----------
+// Stockées dans le paramètre "commandes" : liste de
+// { id, nom, clientId, rdvId|null, delaiJours|null, statut, creeLe, commandeLe, receptionneLe, livreLe }
+// statut : "a_commander" | "commande" | "receptionne" | "livre"
+const PIECE_DELAIS = [
+  { jours: 7, label: "1 semaine" },
+  { jours: 14, label: "2 semaines" },
+  { jours: 21, label: "3 semaines" },
+  { jours: 30, label: "1 mois" },
+  { jours: 60, label: "2 mois" },
+];
+const PIECE_STATUTS = [
+  { key: "a_commander", label: "À commander", next: "commande", nextLabel: "Marquer « Commandé »" },
+  { key: "commande", label: "Commandé", next: "receptionne", nextLabel: "Marquer « Réceptionné »" },
+  { key: "receptionne", label: "Réceptionné", next: "livre", nextLabel: "Marquer « Livré »" },
+  { key: "livre", label: "Livré", next: null, nextLabel: "" },
+];
+async function loadCommandes() {
+  let list = await DB.getParam("commandes", []);
+  // Migration unique : pièces saisies en v1.54.0 directement dans les RDV.
+  if (!(await DB.getParam("commandesMigrated", false))) {
+    for (const r of await DB.listRendezvous()) {
+      if (!r.pieces || !r.pieces.length) continue;
+      for (const p of r.pieces) {
+        list.push({ id: p.id || uid(), nom: p.nom, clientId: r.clientId, rdvId: r.id, delaiJours: p.delaiJours ?? null,
+          statut: p.confirmee ? "commande" : "a_commander", creeLe: toISO(new Date()), commandeLe: p.confirmeeLe || null });
+      }
+      delete r.pieces;
+      await DB.saveRendezvous(r);
+    }
+    await DB.setParam("commandes", list);
+    await DB.setParam("commandesMigrated", true);
+  }
+  return list;
+}
+async function saveCommandes(list) { await DB.setParam("commandes", list); }
+
+// Date limite de commande : seulement pour une pièce liée à un RDV à venir avec un délai.
+function pieceDueISO(c, rdvMap) {
+  const r = c.rdvId && rdvMap[c.rdvId];
+  if (!r || r.statut === "honore" || c.delaiJours == null) return null;
+  const [y, m, d] = r.date.split("-").map(Number);
+  return toISO(addDays(new Date(y, m - 1, d), -c.delaiJours));
+}
+// Résumé pour l'accueil : nombre de pièces en cours et d'actions urgentes.
+async function piecesSummary() {
+  const list = (await loadCommandes()).filter((c) => c.statut !== "livre");
+  const rdvMap = Object.fromEntries((await DB.listRendezvous()).map((r) => [r.id, r]));
+  const todayISO = toISO(new Date());
+  const count = (k) => list.filter((c) => c.statut === k).length;
+  const late = list.filter((c) => c.statut === "a_commander" && pieceDueISO(c, rdvMap) && pieceDueISO(c, rdvMap) <= todayISO).length;
+  return { total: list.length, aCommander: count("a_commander"), commande: count("commande"), receptionne: count("receptionne"), late };
+}
+
+// Éditeur de pièces réutilisable (prise de RDV, RDV honoré).
+function createPiecesEditor(container, addBtn, initial, withDelay) {
+  let pieces = initial.map((p) => ({ ...p }));
+  function render() {
+    container.innerHTML = pieces.map((p, i) => {
+      const preset = PIECE_DELAIS.some((d) => d.jours === p.delaiJours);
+      const st = PIECE_STATUTS.find((x) => x.key === p.statut);
+      return `
+      <div class="piece-row" data-idx="${i}">
+        <input type="text" class="piece-nom" value="${escapeAttr(p.nom)}" placeholder="Ex : joint de porte, bougie…" />
+        ${withDelay ? `<div class="piece-line2">
+          <select class="piece-delai">
+            ${PIECE_DELAIS.map((d) => `<option value="${d.jours}" ${p.delaiJours === d.jours ? "selected" : ""}>Commander ${d.label} avant</option>`).join("")}
+            <option value="custom" ${preset ? "" : "selected"}>Autre délai (jours)…</option>
+          </select>
+          <input type="text" inputmode="numeric" class="piece-jours" value="${preset ? "" : escapeAttr(String(p.delaiJours ?? ""))}" placeholder="jours" ${preset ? "hidden" : ""} />
+          <button type="button" class="ma-remove piece-remove" aria-label="Retirer">✕</button>
+        </div>` : `<div class="piece-line2"><span style="flex:1"></span><button type="button" class="ma-remove piece-remove" aria-label="Retirer">✕</button></div>`}
+        ${p.statut && p.statut !== "a_commander" ? `<div class="piece-ok">${st ? st.label : ""}</div>` : ""}
+      </div>`;
+    }).join("");
+    container.querySelectorAll(".piece-row").forEach((row) => {
+      const i = parseInt(row.dataset.idx, 10);
+      row.querySelector(".piece-nom").oninput = (e) => { pieces[i].nom = e.target.value; };
+      row.querySelector(".piece-remove").onclick = () => { pieces.splice(i, 1); render(); };
+      const sel = row.querySelector(".piece-delai");
+      if (sel) {
+        const jours = row.querySelector(".piece-jours");
+        sel.onchange = () => {
+          if (sel.value === "custom") { jours.hidden = false; jours.focus(); }
+          else { jours.hidden = true; pieces[i].delaiJours = parseInt(sel.value, 10); }
+        };
+        jours.oninput = () => { const n = parseInt(jours.value, 10); if (n >= 0) pieces[i].delaiJours = n; };
+      }
+    });
+  }
+  addBtn.onclick = () => {
+    pieces.push({ id: uid(), nom: "", delaiJours: withDelay ? 14 : null, statut: "a_commander", isNew: true });
+    render();
+  };
+  render();
+  return { getList: () => pieces.filter((p) => p.nom.trim()).map((p) => ({ ...p, nom: p.nom.trim() })) };
+}
+// Enregistre les pièces d'un RDV (ajouts, modifications, suppressions de ce RDV uniquement).
+async function savePiecesForRdv(rdv, edited, withDelay) {
+  const all = await loadCommandes();
+  const others = all.filter((c) => c.rdvId !== rdv.id);
+  const oldMap = Object.fromEntries(all.filter((c) => c.rdvId === rdv.id).map((c) => [c.id, c]));
+  const mine = edited.map((p) => {
+    const old = oldMap[p.id];
+    if (old) return { ...old, nom: p.nom, delaiJours: withDelay ? p.delaiJours : old.delaiJours };
+    return { id: p.id, nom: p.nom, clientId: rdv.clientId, rdvId: rdv.id, delaiJours: withDelay ? p.delaiJours : null,
+      statut: "a_commander", creeLe: toISO(new Date()) };
+  });
+  await saveCommandes([...others, ...mine]);
+}
+
+// ---------- Livraison de pièces pendant une tournée ----------
+async function listLivraisonsForDate(iso) {
+  return (await loadCommandes()).filter((c) => c.statut === "receptionne" && c.livraisonDate === iso);
+}
+function renderLivraisonChip(l, clientMap) {
+  const c = clientMap[l.clientId];
+  const addr = c ? c.adresse : "";
+  return `<button class="rdv-chip liv-chip" data-liv-chip="${l.id}">
+    <div class="chip-top-row"><span class="type-badge type-badge-livraison">📦 À livrer</span></div>
+    <span class="chip-name">${clientBadge(c)}${escapeHtml(c ? clientFullName(c) : "Client")}</span>
+    <span class="chip-addr">${escapeHtml(l.nom)}</span>
+    ${addr ? `<span class="chip-addr">📍 ${escapeHtml(addr)}</span>` : ""}
+  </button>`;
+}
+async function openLivraisonDetail(id) {
+  const all = await loadCommandes();
+  const l = all.find((x) => x.id === id);
+  if (!l) return;
+  const c = await DB.getClient(l.clientId);
+  const mm = c ? [c.marque, c.modele].filter(Boolean).join(" ") : "";
+  openSheet(`
+    <h2>📦 Livraison de pièce</h2>
+    <div class="info-block">
+      <div style="font-weight:700;font-size:16px;">${escapeHtml(l.nom)}</div>
+      <div style="font-weight:600;margin-top:3px;">${escapeHtml(clientFullName(c) || "Client")}</div>
+      <div class="near-hint">Poêle : ${mm ? escapeHtml(mm) : "non renseigné"}</div>
+      ${c && c.adresse ? `<div class="near-hint">${escapeHtml(c.adresse)}</div>` : ""}
+      <div class="near-hint" style="margin-top:4px;">Prévue le ${fmtDateFR(l.livraisonDate)} ${l.livraisonPeriode === "matin" ? "matin" : "après-midi"}</div>
+    </div>
+    <button class="btn-primary" id="lv-done" style="width:100%;margin-bottom:8px;">Marquer « Livré » ✓</button>
+    ${c && c.telephone ? `<a class="btn-secondary" href="tel:${c.telephone.replace(/\s+/g, "")}" style="display:block;text-align:center;text-decoration:none;margin-bottom:8px;">📞 Appeler</a>` : ""}
+    <button class="btn-secondary" id="lv-move" style="width:100%;margin-bottom:8px;">Changer le jour</button>
+    <button class="btn-secondary" id="lv-unplan" style="width:100%;margin-bottom:8px;">Retirer de l'agenda (garder « Réceptionné »)</button>
+    <div class="sheet-actions"><button class="btn-secondary" id="lv-close" style="width:100%;">Fermer</button></div>
+  `);
+  document.getElementById("lv-close").onclick = closeSheet;
+  document.getElementById("lv-done").onclick = async () => {
+    l.statut = "livre"; l.livreLe = toISO(new Date());
+    await saveCommandes(all); closeSheet(); toast("Pièce livrée ✓"); refreshAgendaBody();
+  };
+  document.getElementById("lv-unplan").onclick = async () => {
+    l.livraisonDate = null; l.livraisonPeriode = null; l.livraisonOrdre = null;
+    await saveCommandes(all); closeSheet(); toast("Livraison retirée de l'agenda"); refreshAgendaBody();
+  };
+  document.getElementById("lv-move").onclick = () => openLivraisonPlanner(l.id, () => refreshAgendaBody());
+}
+
+// Propose les prochaines demi-journées de tournée proches du client, ou un jour au choix.
+async function openLivraisonPlanner(id, onDone) {
+  const all = await loadCommandes();
+  const l = all.find((x) => x.id === id);
+  if (!l) return;
+  const c = await DB.getClient(l.clientId);
+  const clients = await DB.listClients();
+  const cmap = Object.fromEntries(clients.map((x) => [x.id, x]));
+  const rdvs = (await DB.listRendezvous()).filter((r) => r.statut !== "honore");
+  const todayISO = toISO(new Date());
+  const horizon = toISO(addDays(new Date(), 60));
+  let radius = 10;
+
+  function propositions() {
+    if (!c || c.lat == null) return [];
+    const groups = {};
+    for (const r of rdvs) {
+      if (r.date < todayISO || r.date > horizon) continue;
+      const rc = cmap[r.clientId];
+      if (!rc || rc.lat == null) continue;
+      const per = r.periode === "matin" ? "matin" : "apres-midi";
+      const key = r.date + "|" + per;
+      const d = haversineKm(c.lat, c.lon, rc.lat, rc.lon);
+      const g = (groups[key] ||= { date: r.date, per, n: 0, min: Infinity, nearest: "" });
+      g.n++;
+      if (d < g.min) { g.min = d; g.nearest = clientFullName(rc); }
+    }
+    return Object.values(groups).filter((g) => g.min <= radius).sort((a, b) => a.date.localeCompare(b.date) || a.per.localeCompare(b.per));
+  }
+
+  function draw() {
+    const props = propositions();
+    openSheet(`
+      <h2>Planifier la livraison</h2>
+      <p class="near-hint" style="margin:-4px 0 8px;">${escapeHtml(l.nom)} — ${escapeHtml(clientFullName(c) || "Client")}${c && c.adresse ? "<br>" + escapeHtml(c.adresse) : ""}</p>
+      ${c && c.lat != null ? `
+        <label style="font-size:13px;font-weight:600;">Tournées à moins de</label>
+        <div class="pill-choice pill-4" id="lp-radius" style="margin:6px 0 10px;">
+          ${[5, 10, 15, 25].map((k) => `<button type="button" data-km="${k}" class="${radius === k ? "active period-active" : ""}">${k} km</button>`).join("")}
+        </div>
+        ${props.length ? props.map((g, i) => `
+          <button type="button" class="choice-tile lp-pick" data-i="${i}" style="margin-bottom:6px;">
+            <span>${fmtDateFullFR(g.date)} — ${g.per === "matin" ? "matin" : "après-midi"}<span class="sub">${g.n} RDV · le plus proche : ${escapeHtml(g.nearest)} (${g.min.toFixed(1)} km)</span></span>
+          </button>`).join("") : `<p class="near-hint">Aucune tournée à venir dans ce rayon (60 prochains jours).</p>`}
+      ` : `<p class="near-hint">Adresse du client non géocodée : choisis un jour manuellement.</p>`}
+      <div class="info-block" style="margin-top:10px;">
+        <h3>Un autre jour</h3>
+        <div class="form-row"><input type="date" id="lp-date" value="${todayISO}" /></div>
+        <div class="pill-choice" id="lp-per" style="margin-bottom:8px;">
+          <button type="button" data-val="matin" class="active period-active">Matin</button>
+          <button type="button" data-val="apres-midi">Après-midi</button>
+        </div>
+        <button class="btn-primary" id="lp-manual" style="width:100%;">Planifier ce jour</button>
+      </div>
+      <div class="sheet-actions"><button class="btn-secondary" id="lp-cancel" style="width:100%;">Annuler</button></div>
+    `);
+    document.querySelectorAll("#lp-radius button").forEach((b) => { b.onclick = () => { radius = parseInt(b.dataset.km, 10); draw(); }; });
+    document.querySelectorAll(".lp-pick").forEach((b) => { b.onclick = () => assign(props[parseInt(b.dataset.i, 10)].date, props[parseInt(b.dataset.i, 10)].per); });
+    let per = "matin";
+    document.querySelectorAll("#lp-per button").forEach((b) => {
+      b.onclick = () => { per = b.dataset.val; document.querySelectorAll("#lp-per button").forEach((x) => x.classList.remove("active", "period-active")); b.classList.add("active", "period-active"); };
+    });
+    document.getElementById("lp-manual").onclick = () => {
+      const d = document.getElementById("lp-date").value;
+      if (!d) { toast("Choisis une date"); return; }
+      assign(d, per);
+    };
+    document.getElementById("lp-cancel").onclick = () => { closeSheet(); if (onDone) onDone(); };
+  }
+  async function assign(date, per) {
+    l.livraisonDate = date; l.livraisonPeriode = per; l.livraisonOrdre = null;
+    await saveCommandes(all);
+    closeSheet();
+    toast(`Livraison planifiée : ${fmtDateFR(date)} ${per === "matin" ? "matin" : "après-midi"}`);
+    if (onDone) onDone();
+  }
+  draw();
+}
+
+let piecesFilter = "a_commander";
+async function openPiecesSheet() {
+  const list = await loadCommandes();
+  const clients = await DB.listClients();
+  const cmap = Object.fromEntries(clients.map((c) => [c.id, c]));
+  const rdvMap = Object.fromEntries((await DB.listRendezvous()).map((r) => [r.id, r]));
+  const todayISO = toISO(new Date());
+  const counts = Object.fromEntries(PIECE_STATUTS.map((s) => [s.key, list.filter((c) => c.statut === s.key).length]));
+  const shown = list.filter((c) => c.statut === piecesFilter).sort((a, b) => {
+    const da = pieceDueISO(a, rdvMap) || "9999", db = pieceDueISO(b, rdvMap) || "9999";
+    return da.localeCompare(db) || (a.creeLe || "").localeCompare(b.creeLe || "");
+  });
+  const st = PIECE_STATUTS.find((s) => s.key === piecesFilter);
+
+  const rows = shown.map((c) => {
+    const cl = cmap[c.clientId];
+    const due = pieceDueISO(c, rdvMap);
+    const rdv = c.rdvId && rdvMap[c.rdvId];
+    const late = c.statut === "a_commander" && due && due <= todayISO;
+    let tag = "";
+    if (c.statut === "a_commander" && due) tag = late ? `<span class="piece-tag late">${due < todayISO ? "En retard — à commander avant le " : "À commander aujourd'hui ("}${fmtDateFR(due)}${due < todayISO ? "" : ")"}</span>` : `<span class="piece-tag">À commander avant le ${fmtDateFR(due)}</span>`;
+    else if (c.statut === "receptionne") tag = c.livraisonDate
+      ? `<span class="piece-tag ${c.livraisonDate < todayISO ? "late" : ""}">📦 Livraison prévue le ${fmtDateFR(c.livraisonDate)} ${c.livraisonPeriode === "matin" ? "matin" : "après-midi"}${c.livraisonDate < todayISO ? " (dépassée)" : ""}</span>`
+      : `<span class="piece-tag late">À livrer — non planifiée</span>`;
+    const mm = cl ? [cl.marque, cl.modele].filter(Boolean).join(" ") : "";
+    const hist = [c.commandeLe && `commandé le ${fmtDateFR(c.commandeLe)}`, c.receptionneLe && `réceptionné le ${fmtDateFR(c.receptionneLe)}`, c.livreLe && `livré le ${fmtDateFR(c.livreLe)}`].filter(Boolean).join(" · ");
+    const prev = PIECE_STATUTS[PIECE_STATUTS.findIndex((x) => x.key === c.statut) - 1];
+    return `
+      <div class="info-block piece-item ${late || c.statut === "receptionne" ? "is-late" : ""}">
+        <div style="font-weight:700;font-size:16px;">${escapeHtml(c.nom)}</div>
+        <div style="margin:3px 0;font-weight:600;">${escapeHtml(clientFullName(cl) || "Client")}</div>
+        <div class="near-hint" style="margin:0 0 2px;">Poêle : ${mm ? escapeHtml(mm) : "marque / modèle non renseignés"}</div>
+        ${cl && cl.adresse ? `<div class="near-hint" style="margin:0 0 2px;">${escapeHtml(cl.adresse)}</div>` : ""}
+        ${rdv ? `<div class="near-hint" style="margin:0 0 4px;">RDV ${rdv.statut === "honore" ? "honoré" : "prévu"} le ${fmtDateFR(rdv.date)}</div>` : `<div class="near-hint" style="margin:0 0 4px;">Sans rendez-vous associé</div>`}
+        ${tag}
+        ${hist ? `<div class="near-hint" style="margin-top:4px;">${hist}</div>` : ""}
+        <div style="display:flex;gap:6px;margin-top:8px;">
+          ${c.statut === "receptionne" ? `<button class="btn-secondary piece-plan" data-id="${c.id}" style="flex:1;">📅 ${c.livraisonDate ? "Replanifier" : "Planifier"}</button>` : ""}
+          ${prev ? `<button class="btn-secondary piece-prev" data-id="${c.id}" style="flex:0 0 auto;">↩︎</button>` : ""}
+          ${cl && cl.telephone ? `<a class="btn-secondary" href="tel:${cl.telephone.replace(/\s+/g, "")}" style="flex:0 0 auto;text-align:center;text-decoration:none;">📞</a>` : ""}
+          ${st.next ? `<button class="btn-primary piece-next" data-id="${c.id}" style="flex:1;">${PIECE_STATUTS.find((x) => x.key === st.next).label === "Livré" ? "Marquer « Livré »" : st.nextLabel}</button>` : ""}
+          <button class="btn-danger piece-del" data-id="${c.id}" style="flex:0 0 auto;" aria-label="Supprimer">🗑</button>
+        </div>
+      </div>`;
+  }).join("");
+
+  openSheet(`
+    <h2>Pièces à commander</h2>
+    <div class="pill-choice pill-4" id="pieces-tabs" style="margin-bottom:10px;">
+      ${PIECE_STATUTS.map((s) => `<button type="button" data-val="${s.key}" class="${piecesFilter === s.key ? "active period-active" : ""}">${s.label}${counts[s.key] ? ` (${counts[s.key]})` : ""}</button>`).join("")}
+    </div>
+    ${shown.length ? rows : `<p class="near-hint">Rien dans « ${st.label} ».</p>`}
+    <button class="btn-primary" id="piece-add-btn" style="width:100%;margin-top:6px;">+ Ajouter une pièce</button>
+    <div class="sheet-actions"><button class="btn-secondary" id="ok-btn" style="width:100%;">Fermer</button></div>
+  `);
+  document.getElementById("ok-btn").onclick = () => { closeSheet(); if (state.view === "accueil") render(); };
+  document.querySelectorAll("#pieces-tabs button").forEach((b) => { b.onclick = () => { piecesFilter = b.dataset.val; openPiecesSheet(); }; });
+  document.getElementById("piece-add-btn").onclick = () => openPieceAddSheet();
+
+  const changeStatus = async (id, dir) => {
+    const all = await loadCommandes();
+    const c = all.find((x) => x.id === id);
+    if (!c) return;
+    const i = PIECE_STATUTS.findIndex((x) => x.key === c.statut);
+    const target = PIECE_STATUTS[i + dir];
+    if (!target) return;
+    c.statut = target.key;
+    const today = toISO(new Date());
+    if (dir > 0) { if (target.key === "commande") c.commandeLe = today; if (target.key === "receptionne") c.receptionneLe = today; if (target.key === "livre") c.livreLe = today; }
+    await saveCommandes(all);
+    toast(`Pièce : ${target.label}`);
+    piecesFilter = target.key;
+    openPiecesSheet();
+  };
+  document.querySelectorAll(".piece-next").forEach((b) => { b.onclick = () => changeStatus(b.dataset.id, 1); });
+  document.querySelectorAll(".piece-plan").forEach((b) => { b.onclick = () => openLivraisonPlanner(b.dataset.id, () => openPiecesSheet()); });
+  document.querySelectorAll(".piece-prev").forEach((b) => { b.onclick = () => changeStatus(b.dataset.id, -1); });
+  document.querySelectorAll(".piece-del").forEach((b) => {
+    b.onclick = async () => {
+      if (!confirm("Supprimer cette pièce de la liste ?")) return;
+      await saveCommandes((await loadCommandes()).filter((x) => x.id !== b.dataset.id));
+      openPiecesSheet();
+    };
+  });
+}
+
+// Ajout manuel (appel téléphonique, etc.) : choix de la fiche client + nom de la pièce.
+async function openPieceAddSheet() {
+  const clients = await DB.listClients();
+  let selected = null;
+  openSheet(`
+    <h2>Ajouter une pièce</h2>
+    <div class="form-row"><label>Pièce</label><input type="text" id="pa-nom" placeholder="Ex : joint de porte, bougie…" /></div>
+    <div class="form-row">
+      <label>Client concerné</label>
+      <div id="pa-selected" class="client-picker-selected"></div>
+      <input type="text" id="pa-search" placeholder="Rechercher un client…" />
+      <div id="pa-results" class="client-picker-results"></div>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn-secondary" id="pa-cancel">Annuler</button>
+      <button class="btn-primary" id="pa-save">Ajouter</button>
+    </div>
+  `);
+  const resEl = document.getElementById("pa-results");
+  const selEl = document.getElementById("pa-selected");
+  function showSelected() {
+    if (!selected) { selEl.innerHTML = ""; return; }
+    const mm = [selected.marque, selected.modele].filter(Boolean).join(" ");
+    selEl.innerHTML = `<div class="info-block" style="margin:6px 0;"><strong>${escapeHtml(clientFullName(selected))}</strong><div class="near-hint">${mm ? escapeHtml(mm) : "Marque / modèle non renseignés"}${selected.adresse ? " — " + escapeHtml(selected.adresse) : ""}</div></div>`;
+  }
+  document.getElementById("pa-search").oninput = (e) => {
+    const q = e.target.value.trim().toLowerCase();
+    if (!q) { resEl.innerHTML = ""; return; }
+    const found = clients.filter((c) => (clientFullName(c) || "").toLowerCase().includes(q) || (c.adresse || "").toLowerCase().includes(q)).slice(0, 8);
+    resEl.innerHTML = found.map((c) => `<button type="button" class="client-result" data-id="${c.id}">${escapeHtml(clientFullName(c))}<span class="sub"> ${escapeHtml(c.adresse || "")}</span></button>`).join("") || `<p class="near-hint">Aucun client trouvé.</p>`;
+    resEl.querySelectorAll("[data-id]").forEach((b) => {
+      b.onclick = () => { selected = clients.find((c) => c.id === b.dataset.id); resEl.innerHTML = ""; e.target.value = ""; showSelected(); };
+    });
+  };
+  document.getElementById("pa-cancel").onclick = () => openPiecesSheet();
+  document.getElementById("pa-save").onclick = async () => {
+    const nom = document.getElementById("pa-nom").value.trim();
+    if (!nom) { toast("Indique la pièce à commander"); return; }
+    if (!selected) { toast("Sélectionne le client concerné"); return; }
+    const all = await loadCommandes();
+    all.push({ id: uid(), nom, clientId: selected.id, rdvId: null, delaiJours: null, statut: "a_commander", creeLe: toISO(new Date()) });
+    await saveCommandes(all);
+    piecesFilter = "a_commander";
+    toast("Pièce ajoutée");
+    openPiecesSheet();
+  };
 }
 
 // ---------- Récapitulatif RDV honorés (facturation) ----------
@@ -317,15 +704,71 @@ async function openRecapHonores() {
     return;
   }
 
-  const { startISO, endISO } = currentRecapRange();
+  const todayISO = toISO(new Date());
+  const weekStart = toISO(startOfWeek(new Date()));
+  const weekEnd = toISO(addDays(startOfWeek(new Date()), 4));
+  let choice = "semaine";
+  openSheet(`
+    <h2>Récapitulatif — période</h2>
+    <div class="pill-choice pill-3" id="rc-choice" style="margin-bottom:12px;">
+      <button type="button" data-val="jour">Aujourd'hui</button>
+      <button type="button" data-val="semaine" class="active period-active">Toute la semaine</button>
+      <button type="button" data-val="periode">Période</button>
+    </div>
+    <p class="near-hint" id="rc-hint" style="margin:0 0 10px;"></p>
+    <div id="rc-custom" hidden>
+      <div class="form-row-2">
+        <div class="form-row"><label>Du</label><input type="date" id="rc-from" value="${weekStart}" /></div>
+        <div class="form-row"><label>Au</label><input type="date" id="rc-to" value="${todayISO}" /></div>
+      </div>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn-secondary" id="rc-cancel">Annuler</button>
+      <button class="btn-primary" id="rc-go">Préparer l'e-mail</button>
+    </div>
+  `);
+  const hint = document.getElementById("rc-hint");
+  function refreshHint() {
+    document.getElementById("rc-custom").hidden = choice !== "periode";
+    hint.textContent = choice === "jour" ? `Interventions honorées du ${fmtDateFullFR(todayISO)}.`
+      : choice === "semaine" ? `Interventions honorées du ${fmtDateFullFR(weekStart)} au ${fmtDateFullFR(weekEnd)}.` : "Choisis la première et la dernière date.";
+  }
+  refreshHint();
+  document.querySelectorAll("#rc-choice button").forEach((b) => {
+    b.onclick = () => {
+      choice = b.dataset.val;
+      document.querySelectorAll("#rc-choice button").forEach((x) => x.classList.remove("active", "period-active"));
+      b.classList.add("active", "period-active");
+      refreshHint();
+    };
+  });
+  document.getElementById("rc-cancel").onclick = closeSheet;
+  document.getElementById("rc-go").onclick = async () => {
+    let startISO, endISO;
+    if (choice === "jour") startISO = endISO = todayISO;
+    else if (choice === "semaine") { startISO = weekStart; endISO = weekEnd; }
+    else {
+      startISO = document.getElementById("rc-from").value;
+      endISO = document.getElementById("rc-to").value;
+      if (!startISO || !endISO) { toast("Choisis les deux dates"); return; }
+      if (startISO > endISO) { toast("La date de début doit précéder la date de fin"); return; }
+    }
+    closeSheet();
+    await sendRecapEmail(recapEmail, startISO, endISO);
+  };
+}
+
+async function sendRecapEmail(recapEmail, startISO, endISO) {
   const { nouveaux, habituels } = await buildRecapData(startISO, endISO);
 
   if (nouveaux.length === 0 && habituels.length === 0) {
-    toast("Aucun rendez-vous honoré sur cette période pour l'instant");
+    toast("Aucun rendez-vous honoré sur cette période");
     return;
   }
 
-  let body = `Bonjour,\n\nVoici le récapitulatif des interventions honorées du ${fmtDateFullFR(startISO)} au ${fmtDateFullFR(endISO)}.\n\n`;
+  const sameDay = startISO === endISO;
+  const periodeTxt = sameDay ? `du ${fmtDateFullFR(startISO)}` : `du ${fmtDateFullFR(startISO)} au ${fmtDateFullFR(endISO)}`;
+  let body = `Bonjour,\n\nVoici le récapitulatif des interventions honorées ${periodeTxt}.\n\n`;
   if (nouveaux.length) {
     body += "Nouveaux clients :\n\n" + nouveaux.map((e) => formatRecapEntry(e)).join("\n\n") + "\n\n";
   }
@@ -334,7 +777,7 @@ async function openRecapHonores() {
   }
   body += "Merci,";
 
-  const subject = `Récapitulatif interventions — semaine du ${fmtDateFR(startISO)} au ${fmtDateFR(endISO)}`;
+  const subject = sameDay ? `Récapitulatif interventions — ${fmtDateFR(startISO)}` : `Récapitulatif interventions — du ${fmtDateFR(startISO)} au ${fmtDateFR(endISO)}`;
   window.location.href = `mailto:${recapEmail}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
 }
 
@@ -470,6 +913,7 @@ async function refreshAgendaBody() {
   const clientMap = Object.fromEntries(clients.map((c) => [c.id, c]));
   const today = new Date();
   const domicile = await getDomicileCoords();
+  const weekLivs = (await loadCommandes()).filter((c) => c.statut === "receptionne" && c.livraisonDate && c.livraisonDate >= startISO && c.livraisonDate <= endISO);
 
   let html = `
     <div class="week-nav">
@@ -493,7 +937,9 @@ async function refreshAgendaBody() {
   for (const d of days) {
     const iso = toISO(d);
     const isToday = isSameDay(d, today);
-    const items = (byDate[iso] || []).slice().sort((a, b) => (a.ordre ?? 0) - (b.ordre ?? 0));
+    const livsDay = weekLivs.filter((l) => l.livraisonDate === iso);
+    const items = [...(byDate[iso] || []), ...livsDay.map((l) => ({ _liv: l, id: "liv:" + l.id, clientId: l.clientId, periode: l.livraisonPeriode, ordre: l.livraisonOrdre ?? Infinity }))]
+      .sort((a, b) => (a.ordre ?? 0) - (b.ordre ?? 0));
     const pendingCount = items.filter((r) => r.statut !== "honore").length;
     const calEvents = await getCalendarEventsForDate(iso);
     const holiday = getZoneBHoliday(iso);
@@ -513,9 +959,9 @@ async function refreshAgendaBody() {
       ${pendingCount >= 2 ? `<button class="day-col-optimize" data-optimize="${iso}" title="Optimiser les trajets">
         <svg viewBox="0 0 24 24" width="13" height="13"><path fill="currentColor" d="M12 2c1 3-1 4-1 6 0 1.2 1 2 2 2 1.3 0 2-1 2-2.2 1.6 1.4 3 3.7 3 6.2a6 6 0 0 1-12 0c0-2.6 1.1-4.3 2.3-6C9.2 6.3 10.5 4.4 12 2Z"/></svg>
       </button>` : ""}
-      ${matinItems.length ? `<div class="day-period-label">Matin</div>${matinItems.map((r) => renderRdvChip(r, clientMap, domicile)).join("")}` : ""}
-      ${apremItems.length ? `<div class="day-period-label">Après-midi</div>${apremItems.map((r) => renderRdvChip(r, clientMap, domicile)).join("")}` : ""}
-      ${autresItems.length ? `<div class="day-period-label">Non précisé</div>${autresItems.map((r) => renderRdvChip(r, clientMap, domicile)).join("")}` : ""}
+      ${matinItems.length ? `<div class="day-period-label">Matin</div>${matinItems.map((r) => r._liv ? renderLivraisonChip(r._liv, clientMap) : renderRdvChip(r, clientMap, domicile)).join("")}` : ""}
+      ${apremItems.length ? `<div class="day-period-label">Après-midi</div>${apremItems.map((r) => r._liv ? renderLivraisonChip(r._liv, clientMap) : renderRdvChip(r, clientMap, domicile)).join("")}` : ""}
+      ${autresItems.length ? `<div class="day-period-label">Non précisé</div>${autresItems.map((r) => r._liv ? renderLivraisonChip(r._liv, clientMap) : renderRdvChip(r, clientMap, domicile)).join("")}` : ""}
       <button class="day-col-add" data-add="${iso}">+</button>
     </div>`;
   }
@@ -536,6 +982,9 @@ async function refreshAgendaBody() {
 
   container.querySelectorAll("[data-rdv-chip]").forEach((el) => {
     el.onclick = () => openRdvDetail(el.dataset.rdvChip);
+  });
+  container.querySelectorAll("[data-liv-chip]").forEach((el) => {
+    el.onclick = () => openLivraisonDetail(el.dataset.livChip);
   });
   container.querySelectorAll("[data-optimize]").forEach((el) => {
     el.onclick = () => optimizeDay(el.dataset.optimize);
@@ -712,7 +1161,7 @@ async function computeOptimizedRoute(rdvs, depart, forceFirstId, forceLastId) {
   let missing = 0;
   for (const r of rdvs) {
     const c = cmap[r.clientId];
-    if (c && c.lat != null) points.push({ id: r.id, lat: c.lat, lon: c.lon, name: clientFullName(c), badge: clientBadge(c) });
+    if (c && c.lat != null) points.push({ id: r.id, lat: c.lat, lon: c.lon, name: clientFullName(c), badge: (r._liv ? "📦 Livraison — " : "") + clientBadge(c) });
     else missing++;
   }
   if (points.length < 2) return { error: "Pas assez de clients géocodés sur cette période (minimum 2).", missing };
@@ -722,7 +1171,13 @@ async function computeOptimizedRoute(rdvs, depart, forceFirstId, forceLastId) {
     const r = rdvs.find((x) => x.id === rdvId);
     if (r) r.ordre = result.order.indexOf(rdvId);
   }
-  for (const r of rdvs) if (r.ordre != null && points.some((p) => p.id === r.id)) await DB.saveRendezvous(r);
+  const livs = rdvs.filter((r) => r._liv && r.ordre != null && points.some((p) => p.id === r.id));
+  for (const r of rdvs) if (!r._liv && r.ordre != null && points.some((p) => p.id === r.id)) await DB.saveRendezvous(r);
+  if (livs.length) {
+    const all = await loadCommandes();
+    for (const r of livs) { const c = all.find((x) => x.id === r._liv.id); if (c) c.livraisonOrdre = r.ordre; }
+    await saveCommandes(all);
+  }
 
   const names = result.order.map((id) => points.find((p) => p.id === id)).filter(Boolean).map((p) => `${p.badge}${escapeHtml(p.name)}`);
   return { names, missing, distanceKm: result.distanceKm, durationMin: result.durationMin, estimated: result.estimated, startsAtClient: !!forceFirstId };
@@ -731,6 +1186,10 @@ async function computeOptimizedRoute(rdvs, depart, forceFirstId, forceLastId) {
 // Orchestre l'optimisation Matin puis Après-midi séparément, puis affiche le résultat combiné.
 async function optimizeBothPeriods(dateISO, depart) {
   const allRdvs = (await DB.listRendezvous()).filter((r) => r.date === dateISO && r.statut !== "honore");
+  // Les livraisons de pièces planifiées ce jour-là sont des arrêts comme les autres.
+  for (const l of await listLivraisonsForDate(dateISO)) {
+    allRdvs.push({ id: "liv:" + l.id, clientId: l.clientId, periode: l.livraisonPeriode, ordre: l.livraisonOrdre, _liv: l });
+  }
   const groups = [
     { key: "matin", label: "Matin", rdvs: allRdvs.filter((r) => r.periode === "matin") },
     { key: "apres-midi", label: "Après-midi", rdvs: allRdvs.filter((r) => r.periode !== "matin") },
@@ -760,6 +1219,7 @@ async function optimizeBothPeriods(dateISO, depart) {
         <div class="near-list">${steps.map((n, i) => `<div class="near-item"><span>${i + 1}. ${n}</span></div>`).join("")}</div>
         <div class="info-row" style="margin-top:8px;"><span class="k">Distance</span><span class="v">${o.distanceKm.toFixed(1)} km</span></div>
         ${o.durationMin != null ? `<div class="info-row"><span class="k">Durée estimée</span><span class="v">${Math.round(o.durationMin)} min</span></div>` : ""}
+        <p style="color:var(--smoke);font-size:11.5px;margin:6px 0 0;">Ordre choisi pour le trajet le plus rapide (temps de route), retour au départ inclus. La distance est celle de ce trajet.</p>
       </div>
     `;
   }).join("");
@@ -1008,17 +1468,15 @@ async function renderFiche() {
   document.getElementById("client-photo-camera-input").onchange = (e) => handleClientPhotoFiles(e.target.files);
   document.getElementById("client-photo-add-btn").onclick = () => document.getElementById("client-photo-input").click();
   document.getElementById("client-photo-input").onchange = (e) => handleClientPhotoFiles(e.target.files);
-  document.querySelectorAll("#client-photos-grid .photo-remove").forEach((btn) => {
-    btn.onclick = async () => {
-      const idx = parseInt(btn.dataset.idx, 10);
-      const fresh = await DB.getClient(c.id);
-      if (fresh) {
-        fresh.photos = (fresh.photos || []).filter((_, i) => i !== idx);
-        await DB.saveClient(fresh);
-        render();
-      }
-    };
-  });
+  // La suppression se fait uniquement depuis la photo agrandie (voir visionneuse).
+  photoDeleters["client-photos-grid"] = async (idx) => {
+    const fresh = await DB.getClient(c.id);
+    if (fresh) {
+      fresh.photos = (fresh.photos || []).filter((_, i) => i !== idx);
+      await DB.saveClient(fresh);
+      render();
+    }
+  };
 
   const retryBtn = document.getElementById("retry-geo-btn");
   if (retryBtn) {
@@ -1323,6 +1781,8 @@ async function renderReglagesGeneral() {
     <div class="info-block">
       <h3>À propos</h3>
       <div class="info-row"><span class="k">Version de l'application</span><span class="v">${APP_VERSION}</span></div>
+      <button class="btn-secondary" id="force-update-btn" style="width:100%;margin-top:10px;">Forcer la mise à jour</button>
+      <p class="near-hint" style="margin:6px 0 0;">Recharge la dernière version depuis Internet. Les clients et rendez-vous ne sont pas touchés.</p>
     </div>
 
     <div class="info-block">
@@ -1450,6 +1910,8 @@ async function renderReglagesGeneral() {
       toast("Échec : " + e.message);
     }
   };
+  const fu = document.getElementById("force-update-btn");
+  if (fu) fu.onclick = forceAppUpdate;
 }
 
 // ---------- Réglages : Articles et consommables ----------
@@ -1518,6 +1980,7 @@ async function buildBackupPayload() {
     clients: await DB.listClients(),
     rendezvous: await DB.listRendezvous(),
     interventions: (await Promise.all((await DB.listClients()).map((c) => DB.listInterventionsForClient(c.id)))).flat(),
+    commandes: await loadCommandes(),
     exportedAt: new Date().toISOString(),
   };
 }
@@ -1549,6 +2012,11 @@ async function runCloudImport(fileId) {
     for (const c of data.clients || []) await DB.saveClient(c);
     for (const r of data.rendezvous || []) await DB.saveRendezvous(r);
     for (const i of data.interventions || []) await DB.saveIntervention(i);
+    if (data.commandes) {
+      const cur = await loadCommandes();
+      const ids = new Set(cur.map((c) => c.id));
+      await saveCommandes([...cur, ...data.commandes.filter((c) => !ids.has(c.id))]);
+    }
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e.message };
@@ -2086,6 +2554,8 @@ async function confirmSnapshotRestore(fileId, label) {
     await DB.clearClients();
     await DB.clearRendezvous();
     await DB.clearInterventions();
+    await DB.setParam("commandes", []);
+    await DB.setParam("commandesMigrated", true);
     toast("Restauration en cours…");
     const r = await runCloudImport(fileId);
     toast(r.ok ? "Instantané restauré ✓" : "Échec de la restauration : " + r.error);
@@ -2131,12 +2601,28 @@ function lbDist(t0, t1) {
   return Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
 }
 
-function openPhotoLightbox(src) {
+const photoDeleters = {};   // id de la grille -> fonction(idx) de suppression
+let lbDeleteFn = null;
+const lbDeleteBtn = document.getElementById("lightbox-delete-btn");
+const lbConfirm = document.getElementById("lightbox-confirm");
+function openPhotoLightbox(src, onDelete) {
   lightboxImg.src = src;
   lbResetZoom();
+  lbDeleteFn = onDelete || null;
+  lbDeleteBtn.hidden = !lbDeleteFn;
+  lbConfirm.hidden = true;
   photoLightbox.hidden = false;
 }
+lbDeleteBtn.onclick = () => { lbConfirm.hidden = false; };
+document.getElementById("lightbox-confirm-no").onclick = () => { lbConfirm.hidden = true; };
+document.getElementById("lightbox-confirm-yes").onclick = async () => {
+  const fn = lbDeleteFn;
+  closePhotoLightbox();
+  if (fn) { await fn(); toast("Photo supprimée"); }
+};
 function closePhotoLightbox() {
+  lbConfirm.hidden = true;
+  lbDeleteFn = null;
   photoLightbox.hidden = true;
   lightboxImg.src = "";
   lbResetZoom();
@@ -2147,7 +2633,12 @@ photoLightbox.addEventListener("click", (e) => { if (e.target === photoLightbox)
 // historique d'intervention) sans avoir à câbler chaque emplacement séparément.
 document.addEventListener("click", (e) => {
   const img = e.target.closest(".photo-thumb img");
-  if (img) openPhotoLightbox(img.src);
+  if (!img) return;
+  const grid = img.closest("[id$='-photos-grid']");
+  const thumb = img.closest(".photo-thumb");
+  const del = grid && photoDeleters[grid.id];
+  const idx = parseInt(thumb.dataset.idx, 10);
+  openPhotoLightbox(img.src, del && !isNaN(idx) ? () => del(idx) : null);
 });
 
 lightboxScroll.addEventListener("touchstart", (e) => {
@@ -2710,6 +3201,11 @@ async function openRdvForm(prefill = {}, existing) {
         <button type="button" data-val="depannage" class="${type === "depannage" ? "active type-depannage" : ""}">Dépannage</button>
       </div>
     </div>
+    <div class="form-row">
+      <label>Pièce à commander (facultatif)</label>
+      <div id="f-pieces"></div>
+      <button type="button" class="btn-secondary" id="add-piece-btn" style="width:100%;margin-top:6px;">+ Ajouter une pièce à commander</button>
+    </div>
     <div class="form-row"><label>Commentaire (facultatif)</label><textarea id="f-comment">${escapeHtml(r.commentaire || "")}</textarea></div>
     <div id="near-container"></div>
     <div class="info-block" style="margin-top:2px;">
@@ -2950,6 +3446,10 @@ async function openRdvForm(prefill = {}, existing) {
     };
   });
 
+  // ---------- Pièces à commander ----------
+  const existingPieces = existing ? (await loadCommandes()).filter((c) => c.rdvId === existing.id) : [];
+  const piecesEditor = createPiecesEditor(document.getElementById("f-pieces"), document.getElementById("add-piece-btn"), existingPieces, true);
+
   document.getElementById("cancel-btn").onclick = closeSheet;
   document.getElementById("save-btn").onclick = async () => {
     if (!selectedClientId) { toast("Sélectionne ou crée un client"); return; }
@@ -2967,6 +3467,7 @@ async function openRdvForm(prefill = {}, existing) {
       ordre: r.ordre ?? Date.now(),
     };
     await DB.saveRendezvous(item);
+    await savePiecesForRdv(item, piecesEditor.getList(), true);
     closeSheet();
     if (existing) {
       toast("Rendez-vous mis à jour");
@@ -3218,6 +3719,11 @@ async function openHonoreForm(r, client) {
     <div class="info-block">
       <h3>Compte-rendu d'intervention</h3>
       <div class="form-row">
+        <label>Pièce à commander pour ce client (facultatif)</label>
+        <div id="f-pieces"></div>
+        <button type="button" class="btn-secondary" id="add-piece-btn" style="width:100%;margin-top:6px;">+ Ajouter une pièce à commander</button>
+      </div>
+      <div class="form-row">
         <label>Compte-rendu (facultatif)</label>
         <textarea id="f-compte-rendu" placeholder="Ex : prévoir changement moteur, joint de porte à revoir...">${escapeHtml(r.compteRendu || "")}</textarea>
       </div>
@@ -3240,6 +3746,17 @@ async function openHonoreForm(r, client) {
   `);
 
   // ---------- Montant : articles + calcul du total ----------
+  // Le montant du chèque unique / virement suit le Total TTC en direct,
+  // tant qu'il n'a pas été modifié à la main.
+  let payAmountTouched = !!((cheques[0] && cheques[0].montant) || virement.montant);
+  function syncPaiementAmount(t) {
+    if (payAmountTouched || !t) return;
+    const val = t.totalTTC > 0 ? fmtMontant(t.totalTTC) : "";
+    const ch = document.getElementById("f-cheque-montant-0");
+    if (mode === "cheque" && cheques.length === 1 && ch) { ch.value = val; cheques[0].montant = val; }
+    const vi = document.getElementById("f-virement-montant");
+    if (mode === "virement" && vi) { vi.value = val; virement.montant = val; }
+  }
   function refreshMontantTotal() {
     const m = {
       entretienHT: document.getElementById("f-entretien-ht").value,
@@ -3251,6 +3768,7 @@ async function openHonoreForm(r, client) {
       <div class="info-row"><span class="k">Total HT</span><span class="v">${fmtMontant(t.totalHT)}€</span></div>
       <div class="info-row" style="border-top:1px solid var(--line);"><span class="k" style="font-weight:700;">Total TTC (TVA 10%)</span><span class="v" style="font-weight:700;color:var(--ember);">${fmtMontant(t.totalTTC)}€</span></div>
     `;
+    syncPaiementAmount(t);
     return t;
   }
 
@@ -3383,6 +3901,8 @@ async function openHonoreForm(r, client) {
         <div class="form-row"><label>Montant du virement (€)</label><input type="text" inputmode="decimal" id="f-virement-montant" value="${escapeAttr(virement.montant)}" /></div>
         <div class="form-row"><label>Commentaire (facultatif)</label><input type="text" id="f-virement-comment" value="${escapeAttr(virement.commentaire)}" /></div>
       `;
+      document.getElementById("f-virement-montant").oninput = () => { payAmountTouched = true; };
+      refreshMontantTotal();
     }
   }
 
@@ -3396,27 +3916,25 @@ async function openHonoreForm(r, client) {
         <div class="form-row"><label>Commentaire (facultatif)</label><input type="text" id="f-cheque-comment-${i}" value="${escapeAttr(c.commentaire)}" /></div>
       </div>
     `).join("");
-    // S'il n'y a qu'un seul chèque et qu'aucun montant n'a encore été saisi à la main,
-    // pré-remplit avec le total TTC calculé dans la section Montant, juste au-dessus.
-    if (cheques.length === 1 && !cheques[0].montant) {
-      const t = refreshMontantTotal();
-      if (t && t.totalTTC > 0) {
-        const input = document.getElementById("f-cheque-montant-0");
-        if (input) input.value = fmtMontant(t.totalTTC);
-      }
-    }
+    cheques.forEach((_, i) => {
+      const inp = document.getElementById(`f-cheque-montant-${i}`);
+      if (inp) inp.oninput = () => { payAmountTouched = true; };
+    });
+    // Un seul chèque : son montant suit le Total TTC (sauf modification manuelle).
+    refreshMontantTotal();
   }
 
   renderDetails();
 
+  const honorePiecesEditor = createPiecesEditor(document.getElementById("f-pieces"), document.getElementById("add-piece-btn"),
+    (await loadCommandes()).filter((c) => c.rdvId === r.id), false);
+
   function renderHonorePhotosGrid() {
     document.getElementById("honore-photos-grid").innerHTML = photoGridHtml(honorePhotos, true);
-    document.querySelectorAll("#honore-photos-grid .photo-remove").forEach((btn) => {
-      btn.onclick = () => {
-        honorePhotos = honorePhotos.filter((_, i) => i !== parseInt(btn.dataset.idx, 10));
-        renderHonorePhotosGrid();
-      };
-    });
+    photoDeleters["honore-photos-grid"] = (idx) => {
+      honorePhotos = honorePhotos.filter((_, i) => i !== idx);
+      renderHonorePhotosGrid();
+    };
   }
   async function handleHonorePhotoFiles(files) {
     const newPhotos = await resizeImageFilesToDataURLs(files);
@@ -3461,6 +3979,7 @@ async function openHonoreForm(r, client) {
       description: [...formatMontantLines(montant), ...formatPaiementLines(paiement)].join(" / "),
       photos: honorePhotos,
     });
+    await savePiecesForRdv(r, honorePiecesEditor.getList(), false);
     r.statut = "honore";
     r.montant = montant;
     r.paiement = paiement;
@@ -3664,9 +4183,8 @@ async function resizeImageFilesToDataURLs(fileList) {
 function photoGridHtml(photos, removable) {
   if (!photos || photos.length === 0) return "";
   return `<div class="photo-grid">${photos.map((src, i) => `
-    <div class="photo-thumb">
+    <div class="photo-thumb" data-idx="${i}">
       <img src="${src}" alt="" />
-      ${removable ? `<button type="button" class="photo-remove" data-idx="${i}" aria-label="Supprimer">×</button>` : ""}
     </div>
   `).join("")}</div>`;
 }
@@ -3678,9 +4196,34 @@ function escapeHtml(str) {
 function escapeAttr(str) { return escapeHtml(str); }
 
 // ---------- Service worker (offline) ----------
+const APP_FILES = ["./", "index.html", "style.css", "db.js", "geo.js", "drive.js", "calendar.js", "app.js", "manifest.json"];
+
+// Mise à jour forcée : supprime le service worker et ses caches (pas les données), recharge
+// chaque fichier depuis Internet en contournant le cache du navigateur, puis relance l'appli.
+async function forceAppUpdate() {
+  if (!navigator.onLine) { toast("Connexion Internet nécessaire"); return; }
+  toast("Mise à jour en cours…");
+  try {
+    if ("serviceWorker" in navigator) {
+      for (const reg of await navigator.serviceWorker.getRegistrations()) await reg.unregister();
+    }
+    if (window.caches) for (const k of await caches.keys()) await caches.delete(k);
+    await Promise.all(APP_FILES.map((f) => fetch(f, { cache: "reload" }).catch(() => {})));
+  } catch (e) { /* on recharge quand même */ }
+  location.replace(location.pathname + "?maj=" + Date.now());
+}
+
 if ("serviceWorker" in navigator) {
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  // Quand une nouvelle version prend la main, on recharge une fois pour l'afficher tout de suite.
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController || reloaded) return;
+    reloaded = true;
+    location.reload();
+  });
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("sw.js").then((reg) => { reg.update(); }).catch(() => {});
+    navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then((reg) => { reg.update(); }).catch(() => {});
   });
 }
 
